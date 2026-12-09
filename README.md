@@ -324,7 +324,7 @@ Without org billing access the report shows `Monthly (You)` with your usage and 
 |---|---|
 | Codex | `~/.codex/auth.json` (`tokens.access_token`, `tokens.account_id`) |
 | Claude | `$CLAUDE_CONFIG_DIR/.credentials.json`, default `~/.claude/.credentials.json` (`claudeAiOauth.accessToken`) |
-| Cursor | `%APPDATA%\Cursor\User\globalStorage\state.vscdb`, SQLite keys `cursorAuth/accessToken` / `cursorAuth/refreshToken` |
+| Cursor | `%APPDATA%\Cursor\User\globalStorage\state.vscdb`, SQLite keys `cursorAuth/accessToken` / `cursorAuth/refreshToken`. Newer Cursor versions store them encrypted; agentsctl decrypts them with Cursor's own key (`os_crypt.encrypted_key` in `%APPDATA%\Cursor\Local State`, unwrapped with Windows DPAPI for the current user) |
 | Copilot | Login name from `~/.copilot/config.json`, token from Windows Credential Manager entry `copilot-cli/https://github.com:<login>` (read-only `CredReadW`); falls back to `gh auth token` |
 
 ## Token refresh and write-back
@@ -358,7 +358,8 @@ write is careful:
   so the file is never half-written. No backup copies (which would contain tokens) are created.
 - Cursor: one short SQLite transaction `UPDATE`s `cursorAuth/accessToken` and
   `cursorAuth/refreshToken`, with the same compare-and-swap. If the database is locked (Cursor
-  is writing), nothing is written and the new token is only used for this run.
+  is writing), nothing is written and the new token is only used for this run. If Cursor stores
+  the tokens encrypted, the new ones are written encrypted with the same key.
 
 If the refresh fails, the provider shows
 ``token expired and refresh failed (<status>) — run `codex` once`` (or `claude`, or "sign in to

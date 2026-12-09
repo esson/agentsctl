@@ -3,6 +3,7 @@ import path from "node:path";
 import type { CollectOptions, Provider, ProviderResult, UsageWindow } from "../types.js";
 import { isExpired, requestTokenRefresh, withRefresh } from "../refresh.js";
 import { loadSqlite, type SqliteCtor } from "../sqlite.js";
+import { isSealed, loadSafeStorageCipher, seal, unseal, type SafeStorageCipher } from "./safeStorage.js";
 import { decodeJwtExp, errorMessage, fetchJson, isFiniteNumber, isRecord, ProviderError, toErrorResult, withStart } from "../util.js";
 
 // Verified contract: docs/providers/cursor-usage.md
@@ -100,9 +101,27 @@ function asText(v: unknown): string | undefined {
 interface CursorAuth {
   accessToken: string;
   refreshToken?: string;
+  /** `cursorAuth/refreshToken` exactly as stored (maybe encrypted): the compare-and-swap value. */
+  storedRefresh?: string;
+  /** Set when Cursor stores the tokens encrypted; write-back then encrypts too. */
+  cipher?: SafeStorageCipher;
 }
 
-async function readCursorAuth(file: string): Promise<CursorAuth> {
+type CipherLoader = () => Promise<SafeStorageCipher>;
+
+/** Cursor's user-data folder ("Local State" lives here) from the state.vscdb path. */
+const userDataDir = (file: string): string => path.resolve(path.dirname(file), "..", "..");
+
+function open(cipher: SafeStorageCipher, stored: string): string {
+  if (!isSealed(stored)) return stored;
+  try {
+    return unseal(cipher, stored);
+  } catch (e) {
+    throw new ProviderError(`cannot decrypt Cursor's stored login: ${errorMessage(e)}`);
+  }
+}
+
+async function readCursorAuth(file: string, loadCipher: CipherLoader): Promise<CursorAuth> {
   const Database = await loadSqlite();
   let access: unknown;
   let refresh: unknown;
@@ -130,21 +149,34 @@ async function readCursorAuth(file: string): Promise<CursorAuth> {
   if (!accessToken) {
     throw new ProviderError("not logged in: no cursorAuth/accessToken in state.vscdb (open Cursor and sign in)");
   }
-  return { accessToken, refreshToken: asText(refresh) };
+  const storedRefresh = asText(refresh);
+  if (!isSealed(accessToken) && !(storedRefresh && isSealed(storedRefresh))) {
+    return { accessToken, refreshToken: storedRefresh, storedRefresh };
+  }
+  const cipher = await loadCipher();
+  return {
+    accessToken: open(cipher, accessToken),
+    refreshToken: storedRefresh === undefined ? undefined : open(cipher, storedRefresh),
+    storedRefresh,
+    cipher,
+  };
 }
 
 /**
  * Write the refreshed tokens back in one short IMMEDIATE transaction, only if the stored refresh
  * token is still the one we used (CAS). Returns the access token to use: ours, or Cursor's own if
  * it refreshed concurrently. If the DB is busy/locked or anything fails, nothing is written and
- * our new token is used in memory only.
+ * our new token is used in memory only. `usedRefresh` is the refresh token exactly as stored;
+ * with a `cipher` (Cursor stores the tokens encrypted) the new tokens are stored encrypted too.
  */
 export async function writeBackCursorTokens(
   file: string,
   usedRefresh: string,
   accessToken: string,
   refreshToken: string,
+  cipher?: SafeStorageCipher,
 ): Promise<string> {
+  const stored = (token: string): string => (cipher ? seal(cipher, token) : token);
   const Database = await loadSqlite();
   let db: InstanceType<SqliteCtor> | undefined;
   try {
@@ -156,11 +188,12 @@ export async function writeBackCursorTokens(
       const storedRefresh = (get.get(REFRESH_KEY) as { value: unknown } | undefined)?.value;
       if (asText(storedRefresh) !== usedRefresh) {
         const current = asText((get.get(ACCESS_KEY) as { value: unknown } | undefined)?.value);
-        return current ?? accessToken;
+        if (current === undefined) return accessToken;
+        return cipher && isSealed(current) ? unseal(cipher, current) : current;
       }
       const storedAccess = (get.get(ACCESS_KEY) as { value: unknown } | undefined)?.value;
-      upd.run(Buffer.isBuffer(storedAccess) ? Buffer.from(accessToken, "utf8") : accessToken, ACCESS_KEY);
-      upd.run(Buffer.isBuffer(storedRefresh) ? Buffer.from(refreshToken, "utf8") : refreshToken, REFRESH_KEY);
+      upd.run(Buffer.isBuffer(storedAccess) ? Buffer.from(stored(accessToken), "utf8") : stored(accessToken), ACCESS_KEY);
+      upd.run(Buffer.isBuffer(storedRefresh) ? Buffer.from(stored(refreshToken), "utf8") : stored(refreshToken), REFRESH_KEY);
       return accessToken;
     }).immediate();
   } catch {
@@ -178,13 +211,14 @@ export interface CursorDeps {
   dbPath?: () => string;
   fetchImpl?: typeof fetch;
   now?: () => number;
+  /** Key for tokens Cursor stores encrypted. Defaults to Cursor's own OS-protected key. */
+  safeStorage?: (userDataDir: string) => Promise<SafeStorageCipher>;
 }
 
 async function refreshCursor(file: string, auth: CursorAuth, deps: CursorDeps): Promise<string> {
-  const usedRefresh = auth.refreshToken!;
   const res = await requestTokenRefresh({
     url: TOKEN_URL,
-    body: { grant_type: "refresh_token", client_id: CLIENT_ID, refresh_token: usedRefresh },
+    body: { grant_type: "refresh_token", client_id: CLIENT_ID, refresh_token: auth.refreshToken! },
     headers: { "x-cursor-client-type": "ide" },
     reloginHint: "sign in to Cursor again",
     fetchImpl: deps.fetchImpl,
@@ -195,7 +229,7 @@ async function refreshCursor(file: string, auth: CursorAuth, deps: CursorDeps): 
   const accessToken = res.access_token as string;
   // Cursor itself stores the new access token as the refresh token too (docs/providers/cursor-usage.md).
   const refreshToken = typeof res.refresh_token === "string" && res.refresh_token ? res.refresh_token : accessToken;
-  return writeBackCursorTokens(file, usedRefresh, accessToken, refreshToken);
+  return writeBackCursorTokens(file, auth.storedRefresh!, accessToken, refreshToken, auth.cipher);
 }
 
 export function createCursorProvider(deps: CursorDeps = {}): Provider {
@@ -205,7 +239,7 @@ export function createCursorProvider(deps: CursorDeps = {}): Provider {
     async collect(opts?: CollectOptions): Promise<ProviderResult> {
       try {
         const file = (deps.dbPath ?? cursorDbPath)();
-        const auth = await readCursorAuth(file);
+        const auth = await readCursorAuth(file, () => (deps.safeStorage ?? loadSafeStorageCipher)(userDataDir(file)));
         const exp = decodeJwtExp(auth.accessToken);
         const { windows, plan } = await withRefresh({
           allowRefresh: opts?.refresh ?? true,

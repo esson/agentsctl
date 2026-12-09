@@ -41,6 +41,32 @@ normally does not block and is not blocked by a WAL writer. A `SQLITE_BUSY` erro
 possible during checkpoints, so the implementation should set a small `timeout` and turn a
 BUSY error into a provider error.
 
+## Token encryption at rest
+
+Observed 2026-12-09 on Windows 11: both token values are no longer JWTs but
+`cursor-safe-storage:v1:<base64>` (807 chars). `ItemTable` also has the flag
+`cursor.storage.authTokenEncryptionAtRest`. Sending the stored value as a Bearer token gives 401,
+and using it as a refresh token gives a 200 response without `access_token`.
+
+Evidence source: `out/main.js`, module `cursorAuthTokenStorageCodec.js`:
+
+- Only `cursorAuth/accessToken` and `cursorAuth/refreshToken` are encoded.
+- `encode`: `"cursor-safe-storage:v1:" + safeStorage.encryptString(token).toString("base64")`.
+- `decode`: a value without the prefix is plaintext and is used as it is. So both forms can occur.
+- Cursor keeps plaintext when encryption is off or no trustworthy OS secrets manager exists.
+
+The payload is the Electron `safeStorage` (Chromium OSCrypt) format:
+
+| Platform | Format | Key |
+|---|---|---|
+| Windows (verified) | `v10` + 12-byte nonce + AES-256-GCM ciphertext + 16-byte tag | `os_crypt.encrypted_key` in `%APPDATA%\Cursor\Local State`: base64, prefix `DPAPI`, the rest is unwrapped with DPAPI (`CurrentUser`) to 32 bytes |
+| macOS (not verified) | `v10` + AES-128-CBC, IV 16 spaces | PBKDF2-SHA1(Keychain password of "Cursor Safe Storage", `saltysalt`, 1003 iterations, 16 bytes) |
+| Linux (not verified) | `v10` + AES-128-CBC, IV 16 spaces | PBKDF2-SHA1(`peanuts`, `saltysalt`, 1 iteration, 16 bytes). `v11` uses a key from the desktop keyring and is not supported |
+
+The decrypted value is the same JWT as before (556 chars on 2026-12-09, `exp` about 53 days
+ahead). Implementation: `src/providers/cursor/safeStorage.ts`. A write-back after a refresh
+encrypts the new tokens with the same key when the stored ones were encrypted.
+
 ## Primary endpoint (works)
 
 ```
