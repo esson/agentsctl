@@ -7,6 +7,7 @@ import Database from "better-sqlite3";
 import { createCodexProvider } from "../../src/providers/codex/usage.js";
 import { createClaudeProvider } from "../../src/providers/claude/usage.js";
 import { createCursorProvider } from "../../src/providers/cursor/usage.js";
+import { aesCbcCipher, aesGcmCipher, isSealed, seal, unseal } from "../../src/providers/cursor/safeStorage.js";
 import { detectJsonFormat, formatJson } from "../../src/providers/refresh.js";
 
 // Everything here uses temp dirs and a mocked fetch: no real credential file or endpoint is touched.
@@ -555,6 +556,78 @@ test("cursor: --no-refresh -> no fetch, DB unchanged", async () => {
     assert.equal(!r.ok && r.error, "token expired — open Cursor once to refresh the session");
     assert.equal(calls.length, 0);
     assert.equal(readCursorDb(file)["cursorAuth/accessToken"], oldTok);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Cursor stores the tokens encrypted ("cursor-safe-storage:v1:" + safeStorage ciphertext).
+const CIPHER = aesGcmCipher(Buffer.alloc(32, 7));
+const safeStorage = async () => CIPHER;
+
+test("cursor safeStorage: seal/unseal round-trip, tampering and v11 are rejected", () => {
+  for (const c of [CIPHER, aesCbcCipher("peanuts", 1), aesCbcCipher("keychain-password", 1003)]) {
+    const sealed = seal(c, "tok-123");
+    assert.equal(isSealed(sealed), true);
+    assert.equal(sealed.includes("tok-123"), false);
+    assert.equal(unseal(c, sealed), "tok-123");
+  }
+  assert.equal(isSealed("tok-123"), false);
+  const raw = CIPHER.encrypt("tok-123");
+  raw[raw.length - 1] ^= 1;
+  assert.throws(() => CIPHER.decrypt(raw));
+  assert.throws(() => aesGcmCipher(Buffer.alloc(32, 8)).decrypt(CIPHER.encrypt("tok-123")));
+  assert.throws(() => aesCbcCipher("peanuts", 1).decrypt(Buffer.from("v11abcdefghijklmnop", "latin1")), /desktop keyring/);
+});
+
+test("cursor: encrypted tokens are decrypted before use, DB untouched", async () => {
+  const dir = tmpDir();
+  try {
+    const tok = jwt(VALID, "a");
+    const file = makeCursorDb(dir, seal(CIPHER, tok), seal(CIPHER, tok));
+    const before = readCursorDb(file);
+    const { fetchImpl, calls } = mockFetch((c) => (bearer(c) === tok ? { status: 200, json: CURSOR_USAGE } : { status: 401 }));
+    const r = await createCursorProvider({ dbPath: () => file, fetchImpl, now, safeStorage }).collect({ refresh: true });
+    assert.equal(r.ok, true);
+    assert.equal(tokenCalls(calls).length, 0);
+    assert.deepEqual(readCursorDb(file), before);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("cursor: encrypted + expired -> refresh with the decrypted token -> encrypted write-back", async () => {
+  const dir = tmpDir();
+  try {
+    const oldTok = jwt(EXPIRED, "old");
+    const newTok = jwt(VALID, "new");
+    const file = makeCursorDb(dir, seal(CIPHER, oldTok), seal(CIPHER, oldTok));
+    const { fetchImpl, calls } = mockFetch((c) => {
+      if (c.url.includes("/oauth/token")) return { status: 200, json: { access_token: newTok } };
+      return bearer(c) === newTok ? { status: 200, json: CURSOR_USAGE } : { status: 401 };
+    });
+    const r = await createCursorProvider({ dbPath: () => file, fetchImpl, now, safeStorage }).collect({ refresh: true });
+    assert.equal(r.ok, true);
+    assert.equal((tokenCalls(calls)[0].body as { refresh_token: string }).refresh_token, oldTok);
+    const rows = readCursorDb(file) as Record<string, string>;
+    for (const key of ["cursorAuth/accessToken", "cursorAuth/refreshToken"]) {
+      assert.equal(isSealed(rows[key]), true);
+      assert.equal(unseal(CIPHER, rows[key]), newTok);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("cursor: encrypted token that cannot be decrypted -> clear error, no fetch", async () => {
+  const dir = tmpDir();
+  try {
+    const other = aesGcmCipher(Buffer.alloc(32, 9));
+    const file = makeCursorDb(dir, seal(other, jwt(VALID, "a")), seal(other, jwt(VALID, "a")));
+    const { fetchImpl, calls } = mockFetch(() => ({ status: 200, json: CURSOR_USAGE }));
+    const r = await createCursorProvider({ dbPath: () => file, fetchImpl, now, safeStorage }).collect({ refresh: true });
+    assert.match(String(!r.ok && r.error), /^cannot decrypt Cursor's stored login: /);
+    assert.equal(calls.length, 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
